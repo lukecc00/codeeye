@@ -117,11 +117,13 @@ async function startBackgroundProcess(): Promise<void> {
       callback();
     };
 
+    let stdoutBuffer = '';
     child.stdout.on('data', (chunk: string) => {
-      const line = chunk
-        .split(/\r?\n/u)
-        .map((value) => value.trim())
-        .find((value) => value.length > 0);
+      stdoutBuffer += chunk;
+      const lines = stdoutBuffer.split(/\r?\n/u);
+      stdoutBuffer = lines.pop() ?? '';
+      // Only the JSON server info line counts; logs such as "Port 4966 is busy" come first.
+      const line = lines.map((value) => value.trim()).find((value) => value.startsWith('{'));
 
       if (!line) {
         return;
