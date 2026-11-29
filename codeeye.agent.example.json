@@ -1,0 +1,40 @@
+{
+  "fixAgent": {
+    "enabled": true,
+    "name": "Codex",
+    "command": "codex",
+    "args": [
+      "exec",
+      "--cd",
+      "{repositoryPath}",
+      "--dangerously-bypass-approvals-and-sandbox",
+      "--dangerously-bypass-hook-trust",
+      "--color",
+      "always",
+      "--output-last-message",
+      "{finalOutputPath}",
+      "-"
+    ],
+    "resumeArgs": [
+      "exec",
+      "resume",
+      "--dangerously-bypass-approvals-and-sandbox",
+      "--dangerously-bypass-hook-trust",
+      "--output-last-message",
+      "{finalOutputPath}",
+      "{resumeSessionId}",
+      "-"
+    ]
+  },
+  "summaryAgent": {
+    "enabled": true,
+    "name": "SummaryAgent",
+    "command": "codex"
+  },
+  "reviewAgent": {
+    "enabled": true,
+    "name": "ReviewAgent",
+    "author": "ReviewAgent",
+    "command": "/absolute/path/to/review-agent-adapter"
+  }
+}
