@@ -1,5 +1,5 @@
 import { execFile } from 'child_process';
-import { mkdir, mkdtemp, rm } from 'fs/promises';
+import { mkdir, mkdtemp, realpath, rm, symlink } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { promisify } from 'util';
@@ -78,7 +78,7 @@ describe('repository registry helpers', () => {
   });
 
   it('discovers nested repositories when the workspace root is itself a Git repository', async () => {
-    const workspaceRoot = await mkdtemp(join(tmpdir(), 'codeeye-workspace-'));
+    const workspaceRoot = await realpath(await mkdtemp(join(tmpdir(), 'codeeye-workspace-')));
     temporaryDirectories.push(workspaceRoot);
 
     const baseRepository = join(workspaceRoot, 'demoapp', 'bases', 'android', 'demo_app_android');
@@ -106,5 +106,26 @@ describe('repository registry helpers', () => {
     expect(repositoryPaths).toContain(baseRepository);
     expect(repositoryPaths).toContain(nestedWorktree);
     expect(repositoryPaths).not.toContain(runtimeRepository);
+  });
+
+  it('discovers checkouts linked into the workspace and shows them at the link location', async () => {
+    const sandbox = await realpath(await mkdtemp(join(tmpdir(), 'codeeye-links-')));
+    temporaryDirectories.push(sandbox);
+    const workspaceRoot = join(sandbox, 'workspace');
+    const externalRepository = join(sandbox, 'elsewhere', 'demo_app_ios');
+    await createGitRepository(workspaceRoot);
+    await createGitRepository(externalRepository);
+    await mkdir(join(workspaceRoot, 'repos', 'client'), { recursive: true });
+    await symlink(externalRepository, join(workspaceRoot, 'repos', 'client', 'demo_app_ios'));
+    // A link back to an ancestor must not loop or duplicate.
+    await symlink(workspaceRoot, join(workspaceRoot, 'repos', 'loop'));
+
+    const repositories = await discoverRepositories(workspaceRoot, workspaceRoot);
+    const linked = repositories.filter((repository) => repository.path === externalRepository);
+
+    expect(linked).toHaveLength(1);
+    expect(linked[0].relativePath).toBe(join('repos', 'client', 'demo_app_ios'));
+    expect(linked[0].platform).toBe('ios');
+    expect(repositories.filter((repository) => repository.path === workspaceRoot)).toHaveLength(1);
   });
 });

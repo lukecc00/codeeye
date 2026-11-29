@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
-import { access, readdir, realpath } from 'fs/promises';
-import { basename, relative, resolve, sep } from 'path';
+import { access, readdir, realpath, stat } from 'fs/promises';
+import { basename, isAbsolute, relative, resolve, sep } from 'path';
 
 import { simpleGit } from 'simple-git';
 
@@ -91,15 +91,45 @@ async function pathExists(path: string): Promise<boolean> {
   }
 }
 
+async function isDirectoryEntry(
+  directory: string,
+  entry: { name: string; isDirectory(): boolean; isSymbolicLink(): boolean },
+): Promise<boolean> {
+  if (entry.isDirectory()) return true;
+  if (!entry.isSymbolicLink()) return false;
+  // Workspaces often link existing checkouts in place (repos/<group>/<repo> -> elsewhere).
+  try {
+    return (await stat(resolve(directory, entry.name))).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Collects repositories below `directory`, keyed by physical path. The value is
+ * the path as seen from the workspace root, so linked checkouts keep their
+ * workspace location for display. `visited` holds physical directories already
+ * walked, which stops symlink cycles and duplicate walks.
+ */
 async function collectRepositoryPaths(
   directory: string,
   depth: number,
-  repositories: Set<string>,
+  repositories: Map<string, string>,
+  visited: Set<string> = new Set(),
 ): Promise<void> {
   if (depth > DISCOVERY_MAX_DEPTH) return;
 
+  let physicalDirectory: string;
+  try {
+    physicalDirectory = await realpath(directory);
+  } catch {
+    return;
+  }
+  if (visited.has(physicalDirectory)) return;
+  visited.add(physicalDirectory);
+
   if (await pathExists(resolve(directory, '.git'))) {
-    repositories.add(await realpath(directory));
+    if (!repositories.has(physicalDirectory)) repositories.set(physicalDirectory, directory);
     // A workspace container can itself be a Git repository while also owning
     // independent repositories below it. Keep scanning only at the requested
     // root; once a nested repository is found, stop before walking its source
@@ -116,17 +146,14 @@ async function collectRepositoryPaths(
     return;
   }
 
+  const children: string[] = [];
+  for (const entry of entries) {
+    if (entry.name.startsWith('.') || SKIPPED_DIRECTORIES.has(entry.name)) continue;
+    if (await isDirectoryEntry(directory, entry)) children.push(resolve(directory, entry.name));
+  }
+
   await Promise.all(
-    entries
-      .filter(
-        (entry) =>
-          entry.isDirectory() &&
-          !entry.name.startsWith('.') &&
-          !SKIPPED_DIRECTORIES.has(entry.name),
-      )
-      .map((entry) =>
-        collectRepositoryPaths(resolve(directory, entry.name), depth + 1, repositories),
-      ),
+    children.map((child) => collectRepositoryPaths(child, depth + 1, repositories, visited)),
   );
 }
 
@@ -156,9 +183,15 @@ async function resolveDefaultBranch(
   return undefined;
 }
 
+function isInside(root: string, path: string): boolean {
+  const value = relative(root, path);
+  return value === '' || (value !== '..' && !value.startsWith(`..${sep}`) && !isAbsolute(value));
+}
+
 export async function inspectRepository(
   repositoryPath: string,
   workspaceRoot?: string,
+  workspacePath?: string,
 ): Promise<RepositoryInfo> {
   const resolvedPath = await realpath(resolve(repositoryPath));
   const git = createGit(resolvedPath);
@@ -172,13 +205,16 @@ export async function inspectRepository(
   const remoteUrl = remoteConfig.value || undefined;
   const repositoryName = parseRepositoryName(remoteUrl, resolvedPath);
   const root = workspaceRoot ? await realpath(resolve(workspaceRoot)) : undefined;
-  const relativePath = root ? relative(root, resolvedPath) || '.' : basename(resolvedPath);
+  // A checkout linked into the workspace is shown at its link location.
+  const logicalPath =
+    root && workspacePath && isInside(root, resolve(workspacePath)) ? resolve(workspacePath) : resolvedPath;
+  const relativePath = root ? relative(root, logicalPath) || '.' : basename(resolvedPath);
 
   return {
     id: createRepositoryId(resolvedPath),
-    name: getRepositoryDisplayName(resolvedPath, root),
+    name: getRepositoryDisplayName(logicalPath, root),
     repositoryName,
-    platform: inferRepositoryPlatform(repositoryName, resolvedPath),
+    platform: inferRepositoryPlatform(repositoryName, logicalPath),
     kind: inferRepositoryKind(resolvedPath, root),
     path: resolvedPath,
     relativePath,
@@ -192,19 +228,21 @@ export async function discoverRepositories(
   initialRepositoryPath: string,
   workspaceRoot?: string,
 ): Promise<RepositoryInfo[]> {
-  const repositoryPaths = new Set<string>();
-  const resolvedInitialRepositoryPath = await realpath(resolve(initialRepositoryPath));
+  const repositoryPaths = new Map<string, string>();
   const resolvedWorkspaceRoot = workspaceRoot ? await realpath(resolve(workspaceRoot)) : undefined;
-  repositoryPaths.add(resolvedInitialRepositoryPath);
 
   if (resolvedWorkspaceRoot) {
     await collectRepositoryPaths(resolvedWorkspaceRoot, 0, repositoryPaths);
   }
+  const resolvedInitialRepositoryPath = await realpath(resolve(initialRepositoryPath));
+  if (!repositoryPaths.has(resolvedInitialRepositoryPath)) {
+    repositoryPaths.set(resolvedInitialRepositoryPath, resolve(initialRepositoryPath));
+  }
 
   const repositories: RepositoryInfo[] = [];
-  for (const repositoryPath of repositoryPaths) {
+  for (const [repositoryPath, workspacePath] of repositoryPaths) {
     try {
-      repositories.push(await inspectRepository(repositoryPath, resolvedWorkspaceRoot));
+      repositories.push(await inspectRepository(repositoryPath, resolvedWorkspaceRoot, workspacePath));
     } catch (error) {
       console.warn(`跳过无法读取的 Git 仓库 ${repositoryPath}:`, error);
     }

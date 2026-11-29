@@ -1581,7 +1581,11 @@ export async function startServer(options: ServerOptions): Promise<{
     if (!registeredRepository) {
       throw new AgentRunNotFoundError('未找到指定仓库或工作区');
     }
-    const freshRepository = await inspectRepository(registeredRepository.path, workspaceRoot);
+    const freshRepository = await inspectRepository(
+      registeredRepository.path,
+      workspaceRoot,
+      workspaceRoot ? resolve(workspaceRoot, registeredRepository.relativePath) : undefined,
+    );
     const repository: AgentRunRepository = {
       id: registeredRepository.id,
       name: freshRepository.name,
@@ -2159,7 +2163,11 @@ export async function startServer(options: ServerOptions): Promise<{
       commentFile.path === thread.filePath ? thread : { ...thread, filePath: commentFile.path };
 
     try {
-      const freshRepository = await inspectRepository(registeredRepository.path, workspaceRoot);
+      const freshRepository = await inspectRepository(
+      registeredRepository.path,
+      workspaceRoot,
+      workspaceRoot ? resolve(workspaceRoot, registeredRepository.relativePath) : undefined,
+    );
       const repository: AgentRunRepository = {
         id: registeredRepository.id,
         name: freshRepository.name,

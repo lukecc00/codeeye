@@ -1,6 +1,6 @@
 {
   "name": "codeeye",
-  "version": "5.0.12",
+  "version": "5.0.13",
   "description": "Extensible local code review workbench with GitHub-style diffs, comments, and pluggable AI review/fix agents",
   "keywords": [
     "ai-agent",
