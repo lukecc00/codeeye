@@ -24,6 +24,28 @@ import {
 } from './utils.js';
 import { createCommentCommand } from './comment.js';
 import { getPrPatch, getPrCommentImports } from './github.js';
+import {
+  DEFAULT_MAX_SERVERS,
+  createInstanceKey,
+  findReusableInstance,
+  makeRoomForInstance,
+  registerInstance,
+  touchInstance,
+} from './instances.js';
+
+const DEFAULT_IDLE_TIMEOUT_MINUTES = 24 * 60;
+
+function readNonNegativeInteger(value: string | number | undefined, fallback: number): number {
+  if (value === undefined || value === '') return fallback;
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+function readNonNegativeNumber(value: string | number | undefined, fallback: number): number {
+  if (value === undefined || value === '') return fallback;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
 
 type SpecialArg = 'working' | 'staged' | '.';
 
@@ -173,6 +195,8 @@ interface CliOptions {
   watch?: boolean;
   keepAlive?: boolean;
   background?: boolean;
+  maxServers?: string;
+  idleTimeout?: string;
   context?: number;
   mergeBase?: boolean;
   workspaceRoot?: string;
@@ -296,6 +320,14 @@ program
   .option('--keep-alive', 'keep server running even after browser disconnects')
   .option('--background', 'keep the server running in the background and output JSON info')
   .option(
+    '--max-servers <n>',
+    `keep-alive servers allowed at once; the least recently used is stopped when full, 0 = unlimited (default: ${DEFAULT_MAX_SERVERS}, env CODEEYE_MAX_SERVERS)`,
+  )
+  .option(
+    '--idle-timeout <minutes>',
+    `stop a keep-alive server after this many idle minutes, 0 = never (default: ${DEFAULT_IDLE_TIMEOUT_MINUTES}, env CODEEYE_IDLE_TIMEOUT_MINUTES)`,
+  )
+  .option(
     '--workspace-root <path>',
     'discover Git repositories and worktrees under this directory for in-page switching',
   )
@@ -370,7 +402,31 @@ program
         process.exit(1);
       }
 
+      const maxServers = readNonNegativeInteger(
+        options.maxServers ?? process.env.CODEEYE_MAX_SERVERS,
+        DEFAULT_MAX_SERVERS,
+      );
+      const idleTimeoutMinutes = readNonNegativeNumber(
+        options.idleTimeout ?? process.env.CODEEYE_IDLE_TIMEOUT_MINUTES,
+        DEFAULT_IDLE_TIMEOUT_MINUTES,
+      );
+      const instanceKey = createInstanceKey(process.cwd(), process.argv.slice(2));
+
       if (options.background && !isBackgroundChild) {
+        // The same review is already being served: hand back that instance instead of stacking another.
+        const existing = maxServers > 0 ? await findReusableInstance(instanceKey) : undefined;
+        if (existing) {
+          touchInstance(existing);
+          console.log(
+            JSON.stringify({
+              port: existing.port,
+              url: existing.url,
+              pid: existing.pid,
+              reused: true,
+            }),
+          );
+          return;
+        }
         await startBackgroundProcess();
         return;
       }
@@ -388,6 +444,23 @@ program
       if (backgroundMode) {
         options.keepAlive = true;
         options.open = false;
+      }
+
+      if (options.keepAlive) {
+        // Long-lived servers are pooled: free a slot (least recently used first) before starting.
+        const evicted = await makeRoomForInstance(maxServers, process.pid);
+        for (const record of evicted) {
+          console.error(
+            `Stopped least recently used CodeEye server (pid ${record.pid}, port ${record.port}, ${record.repoPath})`,
+          );
+        }
+        // SIGTERM/SIGHUP would otherwise skip the 'exit' handlers that clean up the registry.
+        for (const signal of ['SIGTERM', 'SIGHUP'] as const) {
+          process.once(signal, () => process.exit(0));
+        }
+        if (backgroundMode) {
+          process.once('SIGINT', () => process.exit(0));
+        }
       }
 
       if (options.pr) {
@@ -464,6 +537,7 @@ program
           openBrowser: options.open,
           clearComments: options.clean,
           keepAlive: options.keepAlive,
+          idleTimeoutMs: Math.round(idleTimeoutMinutes * 60_000),
           watch: options.watch,
           ...(commentImports.length > 0 ? { commentImports } : {}),
         });
@@ -521,6 +595,7 @@ program
         openBrowser: options.open,
         clearComments: options.clean,
         keepAlive: options.keepAlive,
+        idleTimeoutMs: Math.round(idleTimeoutMinutes * 60_000),
         includeUntracked: options.includeUntracked || options.keepAlive || isBackgroundChild,
         watch: options.watch,
         contextLines: options.context,
@@ -546,6 +621,19 @@ program
         reviewAgentAuthor: options.reviewAgentAuthor ?? agentConfig.reviewAgent?.author,
         ...(commentImports.length > 0 ? { commentImports } : {}),
       });
+
+      if (options.keepAlive) {
+        const now = Date.now();
+        registerInstance({
+          pid: process.pid,
+          port,
+          url,
+          key: instanceKey,
+          repoPath: repoPath ?? process.cwd(),
+          startedAt: now,
+          lastUsedAt: now,
+        });
+      }
 
       if (backgroundMode) {
         console.log(JSON.stringify({ port, url, pid: process.pid }));

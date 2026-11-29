@@ -114,6 +114,15 @@ codeeye --help
 
 merge commit 默认不选。如果 merge commit 中包含你手工解决冲突的代码，需要在弹窗里手动勾选。需要退出个人提交模式时，在同一菜单点击“恢复完整分支 Diff”，CodeEye 会保留当前 Base/Target 并清除提交筛选。若无法安全隔离选定提交，CodeEye 会提示调整提交选择或退回普通分支 Diff。
 
+## 常驻服务的上限与回收
+
+`--keep-alive` / `--background` 启动的服务会登记在 `~/.codeeye/instances`（可用 `CODEEYE_STATE_DIR` 改）：
+
+- 同一目录、同一组 diff 参数再次以 `--background` 启动时，直接返回已有服务（JSON 带 `"reused": true`）。
+- 最多同时保留 3 个（`--max-servers <n>` 或 `CODEEYE_MAX_SERVERS`，0 为不限）；满了先停最久未使用的一个，空出的端口给新服务循环使用。
+- 无浏览器连接、无请求、无运行中的 Agent 超过 24 小时自动退出（`--idle-timeout <分钟>` 或 `CODEEYE_IDLE_TIMEOUT_MINUTES`，0 为不退出）；仓库目录被删除时也会退出。
+- 收到 SIGTERM/SIGHUP 时清理登记；回收前校验 pid 仍是 CodeEye 进程，避免误杀复用了 pid 的其他进程。
+
 ## 配置 Agent
 
 Agent 可以完全关闭；不配置 Agent 时，CodeEye 仍是完整的本地代码审查工具。

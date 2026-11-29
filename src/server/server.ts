@@ -1,5 +1,6 @@
 import { spawn } from 'child_process';
 import { createHash, randomUUID } from 'crypto';
+import { existsSync } from 'fs';
 import { readFile, realpath } from 'fs/promises';
 import { type Server } from 'http';
 import { tmpdir } from 'os';
@@ -85,6 +86,8 @@ interface ServerOptions {
   clearComments?: boolean;
   commentImports?: CommentImport[];
   keepAlive?: boolean;
+  /** Keep-alive servers exit after this long with no browser, request or running Agent (0 = never). */
+  idleTimeoutMs?: number;
   includeUntracked?: boolean;
   watch?: boolean;
   diffMode?: DiffMode;
@@ -423,6 +426,12 @@ export async function startServer(
     return undefined;
   };
 
+  let lastActivityAt = Date.now();
+  let heartbeatClients = 0;
+  app.use((_req, _res, next) => {
+    lastActivityAt = Date.now();
+    next();
+  });
   app.use(express.json());
   app.use(express.text()); // For sendBeacon text/plain requests
 
@@ -2316,6 +2325,7 @@ export async function startServer(
       'Access-Control-Allow-Origin': '*',
     });
 
+    heartbeatClients += 1;
     // Send initial heartbeat
     res.write('data: connected\n\n');
 
@@ -2327,6 +2337,8 @@ export async function startServer(
     // When client disconnects (tab closed, navigation, etc.)
     req.on('close', () => {
       clearInterval(heartbeatInterval);
+      heartbeatClients = Math.max(0, heartbeatClients - 1);
+      lastActivityAt = Date.now();
       if (options.keepAlive) {
         console.log('Client disconnected, but server is staying alive (--keep-alive)');
         console.log('Press Ctrl+C to stop the server');
@@ -2420,6 +2432,38 @@ export async function startServer(
     }
   } else if (!options.stdinDiff) {
     console.log('🔍 File watching disabled (--no-watch)');
+  }
+
+  // Keep-alive servers must not linger forever: exit when idle or when the repository is gone.
+  const idleTimeoutMs = options.idleTimeoutMs ?? 0;
+  if (options.keepAlive && idleTimeoutMs > 0) {
+    const hasActiveRuns = () =>
+      [...agentRunManager.list(), ...crSummaryRunManager.list()].some(
+        (run) => run.status === 'queued' || run.status === 'running',
+      );
+    const idleTimer = setInterval(
+      () => {
+        const repositoryGone = !options.stdinDiff && !existsSync(initialRepositoryPath);
+        const idle =
+          heartbeatClients === 0 &&
+          !hasActiveRuns() &&
+          Date.now() - lastActivityAt >= idleTimeoutMs;
+        if (!repositoryGone && !idle) return;
+        console.log(
+          repositoryGone
+            ? 'Repository no longer exists, shutting down CodeEye server...'
+            : `No activity for ${Math.round(idleTimeoutMs / 60_000)} minutes, shutting down CodeEye server...`,
+        );
+        clearInterval(idleTimer);
+        void fileWatcher.stop().finally(() => {
+          agentRunManager.shutdown();
+          crSummaryRunManager.shutdown();
+          process.exit(0);
+        });
+      },
+      Math.min(60_000, Math.max(1_000, Math.floor(idleTimeoutMs / 2))),
+    );
+    idleTimer.unref();
   }
 
   // Check if diff is empty and skip browser opening
