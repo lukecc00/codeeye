@@ -129,6 +129,9 @@ async function startBackgroundProcess(): Promise<void> {
 
       finish(() => {
         console.log(line);
+        // Release the pipes too, otherwise the parent never exits.
+        child.stdout.destroy();
+        child.stderr.destroy();
         child.unref();
         resolve();
       });
