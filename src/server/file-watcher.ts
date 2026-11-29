@@ -6,6 +6,7 @@ import { simpleGit, type SimpleGit } from 'simple-git';
 import { DiffMode, type WatchEvent } from '../types/watch.js';
 
 const GIT_COMMAND_TIMEOUT_MS = 30_000;
+const CHECK_IGNORE_BATCH_SIZE = 500;
 
 interface FileWatcherConfig {
   watchPath: string;
@@ -55,16 +56,32 @@ export class FileWatcherService {
 
   constructor() {}
 
-  async start(
+  private startQueue: Promise<void> = Promise.resolve();
+
+  /** Restarts are serialized so two quick repository switches cannot leave duplicate watchers. */
+  start(
     diffMode: DiffMode,
     watchPath: string,
     debounceMs = 300,
     onCacheInvalidate?: () => void,
   ): Promise<void> {
+    const next = this.startQueue
+      .catch(() => undefined)
+      .then(() => this.startNow(diffMode, watchPath, debounceMs, onCacheInvalidate));
+    this.startQueue = next;
+    return next;
+  }
+
+  private async startNow(
+    diffMode: DiffMode,
+    watchPath: string,
+    debounceMs: number,
+    onCacheInvalidate?: () => void,
+  ): Promise<void> {
     this.config = { watchPath, diffMode, debounceMs, onCacheInvalidate };
 
-    // Stop existing watchers
-    await this.stop();
+    // Stop existing watchers; open pages stay connected across a restart.
+    await this.stop({ keepClients: true });
 
     // No watching for specific commit comparisons
     if (diffMode === DiffMode.SPECIFIC) {
@@ -141,15 +158,25 @@ export class FileWatcherService {
               }
 
               const relevantChangeTypes: WatchChangeType[] = [];
-              for (const event of events) {
-                if (this.shouldIgnoreEvent(event.path, modeConfig.ignore)) {
-                  continue;
-                }
+              const candidates = events.filter(
+                (event) => !this.shouldIgnoreEvent(event.path, modeConfig.ignore),
+              );
 
-                if (watchPath === '.' && (await this.isGitignored(event.path, basePath))) {
-                  continue;
+              if (watchPath === '.') {
+                // A build can emit tens of thousands of events under ignored output dirs: check them
+                // in batches with one git process each, and stop at the first non-ignored change.
+                if (
+                  await this.hasNonIgnoredPath(
+                    candidates.map((event) => event.path),
+                    basePath,
+                  )
+                ) {
+                  this.debouncedBroadcast('file');
                 }
+                return;
+              }
 
+              for (const event of candidates) {
                 if (watchPath === '.git') {
                   const changeType = this.getGitChangeType(
                     event.path,
@@ -271,7 +298,7 @@ export class FileWatcherService {
     }, debounceMs);
   }
 
-  async stop(): Promise<void> {
+  async stop(options: { keepClients?: boolean } = {}): Promise<void> {
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
@@ -288,7 +315,7 @@ export class FileWatcherService {
       }),
     );
     this.subscriptions = [];
-    this.clients = [];
+    if (!options.keepClients) this.clients = [];
   }
 
   addClient(res: Response): void {
@@ -343,16 +370,23 @@ export class FileWatcherService {
     }
   }
 
-  private async isGitignored(filePath: string, basePath: string): Promise<boolean> {
-    if (!this.git) return false;
+  private async hasNonIgnoredPath(filePaths: string[], basePath: string): Promise<boolean> {
+    if (filePaths.length === 0) return false;
+    if (!this.git) return true;
 
-    const relativePath = filePath.replace(basePath + '/', '');
-
-    try {
-      const result = await this.git.checkIgnore([relativePath]);
-      return result.length > 0;
-    } catch {
-      return false;
+    const relativePaths = [
+      ...new Set(filePaths.map((filePath) => filePath.replace(basePath + '/', ''))),
+    ];
+    for (let index = 0; index < relativePaths.length; index += CHECK_IGNORE_BATCH_SIZE) {
+      const batch = relativePaths.slice(index, index + CHECK_IGNORE_BATCH_SIZE);
+      try {
+        const ignored = new Set(await this.git.checkIgnore(batch));
+        if (batch.some((path) => !ignored.has(path))) return true;
+      } catch {
+        // Cannot tell: treat as a real change rather than missing an update.
+        return true;
+      }
     }
+    return false;
   }
 }

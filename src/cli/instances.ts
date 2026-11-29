@@ -15,7 +15,8 @@ import { join } from 'path';
  */
 
 export const DEFAULT_MAX_SERVERS = 3;
-const STOP_TIMEOUT_MS = 3_000;
+// Longer than the server's own bounded shutdown, so it can stop its Agents before any SIGKILL.
+const STOP_TIMEOUT_MS = 8_000;
 
 export interface InstanceRecord {
   pid: number;
@@ -25,6 +26,8 @@ export interface InstanceRecord {
   repoPath: string;
   startedAt: number;
   lastUsedAt: number;
+  /** Entry script of the server process, used to tell it apart from an unrelated process reusing the pid. */
+  entry?: string;
 }
 
 export function getInstancesDir(): string {
@@ -69,19 +72,29 @@ function isAlive(pid: number): boolean {
   }
 }
 
-/** Guards against pid reuse: the pid must still be a CodeEye process. */
-function isCodeEyeProcess(pid: number): boolean {
-  if (!isAlive(pid)) return false;
+/** Guards against pid reuse: the pid must still run the same CodeEye entry script. */
+function isCodeEyeProcess(record: Pick<InstanceRecord, 'pid' | 'entry'>): boolean {
+  if (!isAlive(record.pid)) return false;
   if (process.platform === 'win32') return true;
   try {
-    const command = execFileSync('ps', ['-p', String(pid), '-o', 'command='], {
+    const command = execFileSync('ps', ['-p', String(record.pid), '-o', 'command='], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
     });
-    return /codeeye|difit|cli[/\\]index\.js/iu.test(command);
+    // Records written before `entry` existed fall back to the CodeEye CLI path shape.
+    return record.entry
+      ? command.includes(record.entry)
+      : /[/\\](codeeye|difit)[/\\].*cli[/\\]index\.js|[/\\]\.bin[/\\](codeeye|difit)\b/iu.test(
+          command,
+        );
   } catch {
     return false;
   }
+}
+
+/** The entry script exactly as `ps` shows it (the path the process was launched with). */
+export function currentEntry(): string | undefined {
+  return process.argv[1] || undefined;
 }
 
 function removeRecord(pid: number): void {
@@ -110,7 +123,7 @@ export function listInstances(): InstanceRecord[] {
     } catch {
       record = undefined;
     }
-    if (!record || !Number.isInteger(record.pid) || !isCodeEyeProcess(record.pid)) {
+    if (!record || !Number.isInteger(record.pid) || !isCodeEyeProcess(record)) {
       try {
         unlinkSync(file);
       } catch {
@@ -140,9 +153,33 @@ export function touchInstance(record: InstanceRecord): void {
   }
 }
 
-function isPortOpen(port: number): Promise<boolean> {
+const ACTIVITY_WRITE_INTERVAL_MS = 60_000;
+
+/**
+ * Returns a throttled callback that marks this server as recently used while a browser is
+ * viewing it, so LRU recycling stops the idle servers rather than the one being read.
+ */
+export function createActivityRecorder(record: InstanceRecord): () => void {
+  let lastWrite = record.lastUsedAt;
+  return () => {
+    const now = Date.now();
+    if (now - lastWrite < ACTIVITY_WRITE_INTERVAL_MS) return;
+    lastWrite = now;
+    touchInstance({ ...record, lastUsedAt: now });
+  };
+}
+
+// "localhost" may resolve to ::1 only, so probe both loopback families.
+async function isPortOpen(port: number): Promise<boolean> {
+  for (const host of ['127.0.0.1', '::1']) {
+    if (await canConnect(host, port)) return true;
+  }
+  return false;
+}
+
+function canConnect(host: string, port: number): Promise<boolean> {
   return new Promise((resolve) => {
-    const socket = createConnection({ host: '127.0.0.1', port });
+    const socket = createConnection({ host, port });
     const done = (open: boolean) => {
       socket.destroy();
       resolve(open);

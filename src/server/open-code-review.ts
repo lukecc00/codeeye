@@ -1,4 +1,4 @@
-import { execFile } from 'child_process';
+import { spawn, type ChildProcess } from 'child_process';
 import { mkdir, mkdtemp, rm, stat } from 'fs/promises';
 import { tmpdir } from 'os';
 import { delimiter, dirname, isAbsolute, join, resolve, sep } from 'path';
@@ -48,6 +48,36 @@ interface OpenCodeReviewServiceOptions {
   snapshotDirectory?: string;
 }
 
+const USE_PROCESS_GROUPS = process.platform !== 'win32';
+const activeProcesses = new Set<ChildProcess>();
+
+function signalProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
+  if (!child.pid) return;
+  if (USE_PROCESS_GROUPS) {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch {
+      // group already gone
+    }
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    // already exited
+  }
+}
+
+/** Synchronous last-resort cleanup on process exit: no review/git helper may outlive CodeEye. */
+export function killActiveReviewProcesses(): void {
+  for (const child of activeProcesses) signalProcessGroup(child, 'SIGKILL');
+  activeProcesses.clear();
+}
+
+export function hasActiveReviewProcesses(): boolean {
+  return activeProcesses.size > 0;
+}
+
 function execute(
   command: string,
   args: string[],
@@ -57,26 +87,62 @@ function execute(
   extraEnv?: Record<string, string>,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile(
-      command,
-      args,
-      {
-        cwd,
-        env: { ...process.env, ...extraEnv, OCR_NO_UPDATE: '1' },
-        timeout: timeoutMs,
-        maxBuffer,
-        encoding: 'utf8',
-      },
-      (error, stdout, stderr) => {
-        if (error) {
-          reject(
-            new Error(`OpenCodeReview 执行失败：${stderr.trim() || error.message || '未知错误'}`),
-          );
-          return;
-        }
-        resolve(stdout.trim());
-      },
+    const child = spawn(command, args, {
+      cwd,
+      env: { ...process.env, ...extraEnv, OCR_NO_UPDATE: '1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      // Own process group: a timeout must also stop whatever a wrapper script started.
+      detached: USE_PROCESS_GROUPS,
+    });
+    activeProcesses.add(child);
+    let stdout = '';
+    let stderr = '';
+    let failure: string | undefined;
+    let settled = false;
+
+    const abort = (reason: string) => {
+      if (failure) return;
+      failure = reason;
+      signalProcessGroup(child, 'SIGTERM');
+      setTimeout(() => signalProcessGroup(child, 'SIGKILL'), 3_000).unref();
+    };
+    const finish = (error?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      activeProcesses.delete(child);
+      if (error) {
+        reject(new Error(`OpenCodeReview 执行失败：${error}`));
+        return;
+      }
+      resolve(stdout.trim());
+    };
+    const timer = setTimeout(
+      () => abort(`超过 ${Math.round(timeoutMs / 1000)} 秒未完成`),
+      timeoutMs,
     );
+    timer.unref();
+
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      stdout += chunk;
+      if (stdout.length > maxBuffer) abort('输出超过上限');
+    });
+    child.stderr.on('data', (chunk: string) => {
+      stderr += chunk;
+      if (stderr.length > maxBuffer) abort('错误输出超过上限');
+    });
+    child.once('error', (error) => finish(error.message || '未知错误'));
+    child.once('close', (code, signal) => {
+      if (failure) {
+        finish(`${stderr.trim() ? `${stderr.trim()}；` : ''}${failure}`);
+      } else if (code !== 0) {
+        finish(stderr.trim() || `退出码 ${code ?? signal ?? '未知'}`);
+      } else {
+        finish();
+      }
+    });
   });
 }
 
@@ -249,123 +315,133 @@ export class OpenCodeReviewService {
 
     await mkdir(this.snapshotDirectory, { recursive: true, mode: 0o700 });
     const snapshotRoot = await mkdtemp(join(this.snapshotDirectory, 'codeeye-review-snapshot-'));
-    const objectDir = join(snapshotRoot, 'objects');
-    const indexFile = join(snapshotRoot, 'index');
-    await mkdir(objectDir, { recursive: true, mode: 0o700 });
+    // Any failure below (missing base, file deleted mid-build, git timeout) must not leave the
+    // snapshot and the objects already written to it behind.
+    try {
+      const objectDir = join(snapshotRoot, 'objects');
+      const indexFile = join(snapshotRoot, 'index');
+      await mkdir(objectDir, { recursive: true, mode: 0o700 });
 
-    const repositoryObjectsPath = (
-      await executeGit(
-        repositoryPath,
-        ['rev-parse', '--git-path', 'objects'],
-        undefined,
-        this.timeoutMs,
-        this.maxBuffer,
-      )
-    ).trim();
-    const repositoryObjects = isAbsolute(repositoryObjectsPath)
-      ? repositoryObjectsPath
-      : resolve(repositoryPath, repositoryObjectsPath);
-    const writeEnv = {
-      GIT_INDEX_FILE: indexFile,
-      GIT_OBJECT_DIRECTORY: objectDir,
-      GIT_ALTERNATE_OBJECT_DIRECTORIES: repositoryObjects,
-    };
-
-    await executeGit(
-      repositoryPath,
-      ['read-tree', selection.baseCommitish],
-      writeEnv,
-      this.timeoutMs,
-      this.maxBuffer,
-    );
-
-    for (const file of files) {
-      const path = normalizeRepositoryRelativePath(repositoryPath, file.path);
-      if (file.oldPath && file.oldPath !== file.path) {
+      const repositoryObjectsPath = (
         await executeGit(
           repositoryPath,
-          [
-            'update-index',
-            '--force-remove',
-            '--',
-            normalizeRepositoryRelativePath(repositoryPath, file.oldPath),
-          ],
-          writeEnv,
-          this.timeoutMs,
-          this.maxBuffer,
-        );
-      }
-
-      if (file.status === 'deleted') {
-        await executeGit(
-          repositoryPath,
-          ['update-index', '--force-remove', '--', path],
-          writeEnv,
-          this.timeoutMs,
-          this.maxBuffer,
-        );
-        continue;
-      }
-
-      const absolutePath = resolve(repositoryPath, path);
-      const fileStat = await stat(absolutePath);
-      const mode = (fileStat.mode & 0o111) !== 0 ? '100755' : '100644';
-      const objectId = (
-        await executeGit(
-          repositoryPath,
-          ['hash-object', '-w', '--path', path, absolutePath],
-          writeEnv,
+          ['rev-parse', '--git-path', 'objects'],
+          undefined,
           this.timeoutMs,
           this.maxBuffer,
         )
       ).trim();
+      const repositoryObjects = isAbsolute(repositoryObjectsPath)
+        ? repositoryObjectsPath
+        : resolve(repositoryPath, repositoryObjectsPath);
+      const writeEnv = {
+        GIT_INDEX_FILE: indexFile,
+        GIT_OBJECT_DIRECTORY: objectDir,
+        GIT_ALTERNATE_OBJECT_DIRECTORIES: repositoryObjects,
+      };
+
       await executeGit(
         repositoryPath,
-        ['update-index', '--add', '--cacheinfo', `${mode},${objectId},${path}`],
+        ['read-tree', selection.baseCommitish],
         writeEnv,
         this.timeoutMs,
         this.maxBuffer,
       );
-    }
 
-    const treeId = (
-      await executeGit(repositoryPath, ['write-tree'], writeEnv, this.timeoutMs, this.maxBuffer)
-    ).trim();
-    const commitId = (
-      await executeGit(
-        repositoryPath,
-        [
-          'commit-tree',
-          treeId,
-          '-p',
-          selection.baseCommitish,
-          '-m',
-          'CodeEye Review Agent workspace snapshot',
-        ],
-        {
-          ...writeEnv,
-          GIT_AUTHOR_NAME: 'CodeEye ReviewAgent',
-          GIT_AUTHOR_EMAIL: 'codeeye-review-agent@example.invalid',
-          GIT_COMMITTER_NAME: 'CodeEye ReviewAgent',
-          GIT_COMMITTER_EMAIL: 'codeeye-review-agent@example.invalid',
+      for (const file of files) {
+        const path = normalizeRepositoryRelativePath(repositoryPath, file.path);
+        if (file.oldPath && file.oldPath !== file.path) {
+          await executeGit(
+            repositoryPath,
+            [
+              'update-index',
+              '--force-remove',
+              '--',
+              normalizeRepositoryRelativePath(repositoryPath, file.oldPath),
+            ],
+            writeEnv,
+            this.timeoutMs,
+            this.maxBuffer,
+          );
+        }
+
+        if (file.status === 'deleted') {
+          await executeGit(
+            repositoryPath,
+            ['update-index', '--force-remove', '--', path],
+            writeEnv,
+            this.timeoutMs,
+            this.maxBuffer,
+          );
+          continue;
+        }
+
+        const absolutePath = resolve(repositoryPath, path);
+        const fileStat = await stat(absolutePath);
+        const mode = (fileStat.mode & 0o111) !== 0 ? '100755' : '100644';
+        const objectId = (
+          await executeGit(
+            repositoryPath,
+            ['hash-object', '-w', '--path', path, absolutePath],
+            writeEnv,
+            this.timeoutMs,
+            this.maxBuffer,
+          )
+        ).trim();
+        await executeGit(
+          repositoryPath,
+          ['update-index', '--add', '--cacheinfo', `${mode},${objectId},${path}`],
+          writeEnv,
+          this.timeoutMs,
+          this.maxBuffer,
+        );
+      }
+
+      const treeId = (
+        await executeGit(repositoryPath, ['write-tree'], writeEnv, this.timeoutMs, this.maxBuffer)
+      ).trim();
+      const commitId = (
+        await executeGit(
+          repositoryPath,
+          [
+            'commit-tree',
+            treeId,
+            '-p',
+            selection.baseCommitish,
+            '-m',
+            'CodeEye Review Agent workspace snapshot',
+          ],
+          {
+            ...writeEnv,
+            GIT_AUTHOR_NAME: 'CodeEye ReviewAgent',
+            GIT_AUTHOR_EMAIL: 'codeeye-review-agent@example.invalid',
+            GIT_COMMITTER_NAME: 'CodeEye ReviewAgent',
+            GIT_COMMITTER_EMAIL: 'codeeye-review-agent@example.invalid',
+          },
+          this.timeoutMs,
+          this.maxBuffer,
+        )
+      ).trim();
+
+      return {
+        selection: {
+          baseCommitish: selection.baseCommitish,
+          targetCommitish: commitId,
         },
-        this.timeoutMs,
-        this.maxBuffer,
-      )
-    ).trim();
-
-    return {
-      selection: {
-        baseCommitish: selection.baseCommitish,
-        targetCommitish: commitId,
-      },
-      env: {
-        GIT_ALTERNATE_OBJECT_DIRECTORIES: [objectDir, process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES]
-          .filter((value): value is string => Boolean(value))
-          .join(delimiter),
-      },
-      cleanup: () => rm(snapshotRoot, { recursive: true, force: true }),
-    };
+        env: {
+          GIT_ALTERNATE_OBJECT_DIRECTORIES: [
+            objectDir,
+            process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES,
+          ]
+            .filter((value): value is string => Boolean(value))
+            .join(delimiter),
+        },
+        cleanup: () => rm(snapshotRoot, { recursive: true, force: true }),
+      };
+    } catch (error) {
+      await rm(snapshotRoot, { recursive: true, force: true }).catch(() => undefined);
+      throw error;
+    }
   }
 
   async review(

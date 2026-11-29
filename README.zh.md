@@ -119,9 +119,11 @@ merge commit 默认不选。如果 merge commit 中包含你手工解决冲突�
 `--keep-alive` / `--background` 启动的服务会登记在 `~/.codeeye/instances`（可用 `CODEEYE_STATE_DIR` 改）：
 
 - 同一目录、同一组 diff 参数再次以 `--background` 启动时，直接返回已有服务（JSON 带 `"reused": true`）。
-- 最多同时保留 3 个（`--max-servers <n>` 或 `CODEEYE_MAX_SERVERS`，0 为不限）；满了先停最久未使用的一个，空出的端口给新服务循环使用。
+- 最多同时保留 3 个（`--max-servers <n>` 或 `CODEEYE_MAX_SERVERS`，0 为不限）；满了先停最久未使用的一个（浏览器开着的页面算作在用），空出的端口给新服务循环使用。
 - 无浏览器连接、无请求、无运行中的 Agent 超过 24 小时自动退出（`--idle-timeout <分钟>` 或 `CODEEYE_IDLE_TIMEOUT_MINUTES`，0 为不退出）；仓库目录被删除时也会退出。
 - 收到 SIGTERM/SIGHUP 时清理登记；回收前校验 pid 仍是 CodeEye 进程，避免误杀复用了 pid 的其他进程。
+- 退出时（信号、闲置、被回收、浏览器断开）先停止 Agent 及其整个进程组，不留孤儿进程；后台服务不持有启动进程的输出管道，启动进程退出后不受影响。
+- 临时快照、提交范围 index 在出错时立即删除，进程异常退出留下的残留在下次启动时清理；Agent 运行产物保留 7 天。
 
 ## 配置 Agent
 

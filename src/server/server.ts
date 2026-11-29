@@ -1,7 +1,7 @@
 import { spawn } from 'child_process';
 import { createHash, randomUUID } from 'crypto';
 import { existsSync } from 'fs';
-import { readFile, realpath } from 'fs/promises';
+import { readFile, readdir, realpath, rm, stat } from 'fs/promises';
 import { type Server } from 'http';
 import { tmpdir } from 'os';
 import { join, dirname, isAbsolute, resolve, sep } from 'path';
@@ -30,7 +30,11 @@ import { getFileExtension } from '../utils/fileUtils.js';
 
 import { FileWatcherService } from './file-watcher.js';
 import { DEFAULT_REVISION_COMMIT_LIMIT, GitDiffParser } from './git-diff.js';
-import { OpenCodeReviewService } from './open-code-review.js';
+import {
+  OpenCodeReviewService,
+  hasActiveReviewProcesses,
+  killActiveReviewProcesses,
+} from './open-code-review.js';
 import { CrAgentRunStore } from './cr-agent-run-store.js';
 import {
   AgentRunConflictError,
@@ -88,6 +92,8 @@ interface ServerOptions {
   keepAlive?: boolean;
   /** Keep-alive servers exit after this long with no browser, request or running Agent (0 = never). */
   idleTimeoutMs?: number;
+  /** Called (throttling is up to the caller) whenever a browser or request shows the server is in use. */
+  onActivity?: () => void;
   includeUntracked?: boolean;
   watch?: boolean;
   diffMode?: DiffMode;
@@ -113,7 +119,35 @@ interface ServerOptions {
 
 const GENERATED_STATUS_CACHE_TTL_MS = 60_000;
 const MAX_DIFF_CACHE_ENTRIES = 8;
+const STALE_SCRATCH_AGE_MS = 6 * 60 * 60 * 1000;
+const SCRATCH_PREFIXES = ['codeeye-commit-scope-', 'codeeye-review-snapshot-'];
+
+/**
+ * Scratch dirs are removed in `finally`, which never runs if a previous server was killed or
+ * crashed mid-request. Sweep old leftovers once at startup; recent ones may belong to a live server.
+ */
+async function removeStaleScratchDirectories(directories: string[]): Promise<void> {
+  const cutoff = Date.now() - STALE_SCRATCH_AGE_MS;
+  for (const directory of new Set(directories)) {
+    let names: string[];
+    try {
+      names = await readdir(directory);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      if (!SCRATCH_PREFIXES.some((prefix) => name.startsWith(prefix))) continue;
+      const path = join(directory, name);
+      try {
+        if ((await stat(path)).mtimeMs < cutoff) await rm(path, { recursive: true, force: true });
+      } catch {
+        // removed concurrently or not ours to remove
+      }
+    }
+  }
+}
 const MAX_CR_AGENT_COMMENTS = 80;
+const MAX_CR_AGENT_RECORDS = 100;
 const MIN_REVISION_COMMIT_LIMIT = 1;
 const MAX_REVISION_COMMIT_LIMIT = 5000;
 
@@ -334,9 +368,13 @@ async function resolvePhysicalPath(path: string): Promise<string> {
   }
 }
 
-export async function startServer(
-  options: ServerOptions,
-): Promise<{ port: number; url: string; isEmpty?: boolean; server?: Server }> {
+export async function startServer(options: ServerOptions): Promise<{
+  port: number;
+  url: string;
+  isEmpty?: boolean;
+  server?: Server;
+  shutdown?: () => Promise<void>;
+}> {
   const app = express();
   const fixAgentEnabled =
     (options.enableAgent === true || options.enableFixAgent === true) && !options.stdinDiff;
@@ -358,6 +396,10 @@ export async function startServer(
   let parser = new GitDiffParser(repositoryPath);
   const reviewAgentName = options.reviewAgentName?.trim() || 'ReviewAgent';
   const reviewAgentAuthor = options.reviewAgentAuthor?.trim() || reviewAgentName;
+  void removeStaleScratchDirectories([
+    tmpdir(),
+    ...(options.agentRunsDir ? [join(options.agentRunsDir, 'ocr-snapshots')] : []),
+  ]);
   const openCodeReview = new OpenCodeReviewService({
     command: options.ocrCommand,
     snapshotDirectory: options.agentRunsDir
@@ -366,6 +408,19 @@ export async function startServer(
   });
   const crAgentRunKinds = new Map<string, CrAgentRunKind>();
   const crAgentRunResults = new Map<string, CrAgentRunResult>();
+  // A server can live for a day; keep only the most recent review/summary records in memory.
+  const pruneCrAgentRecords = () => {
+    for (const map of [crAgentRunResults, crAgentRunKinds] as Map<string, unknown>[]) {
+      for (const id of map.keys()) {
+        if (map.size <= MAX_CR_AGENT_RECORDS) break;
+        const nativeRun = crNativeReviewRuns.get(id);
+        if (nativeRun && (nativeRun.status === 'queued' || nativeRun.status === 'running'))
+          continue;
+        map.delete(id);
+        if (map === crAgentRunKinds) crNativeReviewRuns.delete(id);
+      }
+    }
+  };
   const crNativeReviewRuns = new Map<string, AgentRunSnapshot>();
   const crAgentHistoryDirectory = options.agentRunsDir
     ? join(options.agentRunsDir, 'cr-agent-history')
@@ -383,6 +438,9 @@ export async function startServer(
     { value: GeneratedStatusResponse; expiresAt: number }
   >();
   const diffDataCache = new Map<string, DiffResponse>();
+  // Concurrent requests for the same diff share one computation instead of each spawning git.
+  const diffDataInFlight = new Map<string, Promise<DiffResponse>>();
+  let diffCacheGeneration = 0;
   const initialIgnoreWhitespace = options.ignoreWhitespace || false;
   let repositoryRegistry = options.stdinDiff
     ? []
@@ -428,8 +486,12 @@ export async function startServer(
 
   let lastActivityAt = Date.now();
   let heartbeatClients = 0;
-  app.use((_req, _res, next) => {
+  const markActivity = () => {
     lastActivityAt = Date.now();
+    options.onActivity?.();
+  };
+  app.use((_req, _res, next) => {
+    markActivity();
     next();
   });
   app.use(express.json());
@@ -471,6 +533,8 @@ export async function startServer(
 
   // Function to invalidate cache when file changes are detected
   const invalidateCache = () => {
+    diffCacheGeneration += 1;
+    diffDataInFlight.clear();
     diffDataCache.clear();
     generatedStatusCache.clear();
     parser.clearResolvedCommitCache();
@@ -685,6 +749,8 @@ export async function startServer(
       parser = nextParser;
       currentSelection = nextSelection;
       currentCommentSelection = createResolvedCommentSelection(nextDiffData, nextSelection, false);
+      diffCacheGeneration += 1;
+      diffDataInFlight.clear();
       diffDataCache.clear();
       generatedStatusCache.clear();
       setCachedDiffResponse(
@@ -740,14 +806,31 @@ export async function startServer(
         if (cached) {
           responseDiffData = cached;
         } else {
-          responseDiffData = await parser.parseDiff(
-            requestedSelection,
-            ignoreWhitespace,
-            options.contextLines,
-            options.includeUntracked,
-          );
-          setCachedDiffResponse(diffDataCache, cacheKey, responseDiffData);
-          generatedStatusCache.clear();
+          let pending = diffDataInFlight.get(cacheKey);
+          if (!pending) {
+            const generation = diffCacheGeneration;
+            const activeParser = parser;
+            pending = activeParser
+              .parseDiff(
+                requestedSelection,
+                ignoreWhitespace,
+                options.contextLines,
+                options.includeUntracked,
+              )
+              .then((result) => {
+                // Results computed before a file change or repository switch are not cached.
+                if (generation === diffCacheGeneration && activeParser === parser) {
+                  setCachedDiffResponse(diffDataCache, cacheKey, result);
+                  generatedStatusCache.clear();
+                }
+                return result;
+              })
+              .finally(() => {
+                if (diffDataInFlight.get(cacheKey) === pending) diffDataInFlight.delete(cacheKey);
+              });
+            diffDataInFlight.set(cacheKey, pending);
+          }
+          responseDiffData = await pending;
         }
       }
 
@@ -1245,6 +1328,7 @@ export async function startServer(
           : { kind: 'summary', error: run.error ?? message };
       crAgentRunKinds.set(run.id, 'summary');
       crAgentRunResults.set(run.id, result);
+      pruneCrAgentRecords();
       await crAgentRunStore.save('summary', { run, result });
       return false;
     },
@@ -1571,7 +1655,15 @@ export async function startServer(
     };
     crNativeReviewRuns.set(id, run);
     crAgentRunKinds.set(id, 'review');
-    await crAgentRunStore.save('review', { run: cloneCrNativeReviewRun(run) });
+    try {
+      await crAgentRunStore.save('review', { run: cloneCrNativeReviewRun(run) });
+    } catch (error) {
+      // The review never starts, so its snapshot would never be cleaned up otherwise.
+      crNativeReviewRuns.delete(id);
+      crAgentRunKinds.delete(id);
+      await context.ocrContext.cleanup?.().catch(() => undefined);
+      throw error;
+    }
 
     void (async () => {
       try {
@@ -1635,6 +1727,7 @@ export async function startServer(
           },
         };
         crAgentRunResults.set(run.id, result);
+        pruneCrAgentRecords();
         await crAgentRunStore
           .save('review', { run: cloneCrNativeReviewRun(run), result })
           .catch((error) => console.error('Failed to persist Review Agent review result:', error));
@@ -1647,6 +1740,7 @@ export async function startServer(
         run.terminalOutput = message;
         const result: CrAgentRunResult = { kind: 'review', error: message };
         crAgentRunResults.set(run.id, result);
+        pruneCrAgentRecords();
         await crAgentRunStore
           .save('review', { run: cloneCrNativeReviewRun(run), result })
           .catch((persistError) =>
@@ -2331,6 +2425,8 @@ export async function startServer(
 
     // Send heartbeat every 5 seconds
     const heartbeatInterval = setInterval(() => {
+      // An open tab counts as use even when it sends no requests.
+      markActivity();
       res.write('data: heartbeat\n\n');
     }, 5000);
 
@@ -2347,8 +2443,7 @@ export async function startServer(
         setTimeout(async () => {
           console.log('Client disconnected, shutting down server...');
 
-          // Stop file watcher
-          await fileWatcher.stop();
+          await shutdown();
 
           outputFinalComments();
           process.exit(0);
@@ -2410,9 +2505,24 @@ export async function startServer(
     options.preferredPort || 4966,
     options.host || 'localhost',
   );
+  // Every exit path goes through here: stop Agents and helpers (bounded wait), then watchers.
+  let shuttingDown: Promise<void> | undefined;
+  const shutdown = (): Promise<void> => {
+    shuttingDown ??= (async () => {
+      await Promise.all([agentRunManager.shutdown(), crSummaryRunManager.shutdown()]);
+      killActiveReviewProcesses();
+      await fileWatcher.stop();
+    })();
+    return shuttingDown;
+  };
   server.on('close', () => {
-    agentRunManager.shutdown();
-    crSummaryRunManager.shutdown();
+    void shutdown();
+  });
+  // Covers process.exit() from anywhere, including paths that skipped shutdown().
+  process.once('exit', () => {
+    agentRunManager.killAll();
+    crSummaryRunManager.killAll();
+    killActiveReviewProcesses();
   });
 
   // Security warning for non-localhost binding
@@ -2438,7 +2548,10 @@ export async function startServer(
   const idleTimeoutMs = options.idleTimeoutMs ?? 0;
   if (options.keepAlive && idleTimeoutMs > 0) {
     const hasActiveRuns = () =>
-      [...agentRunManager.list(), ...crSummaryRunManager.list()].some(
+      agentRunManager.hasActiveRuns() ||
+      crSummaryRunManager.hasActiveRuns() ||
+      hasActiveReviewProcesses() ||
+      [...crNativeReviewRuns.values()].some(
         (run) => run.status === 'queued' || run.status === 'running',
       );
     const idleTimer = setInterval(
@@ -2455,11 +2568,7 @@ export async function startServer(
             : `No activity for ${Math.round(idleTimeoutMs / 60_000)} minutes, shutting down CodeEye server...`,
         );
         clearInterval(idleTimer);
-        void fileWatcher.stop().finally(() => {
-          agentRunManager.shutdown();
-          crSummaryRunManager.shutdown();
-          process.exit(0);
-        });
+        void shutdown().finally(() => process.exit(0));
       },
       Math.min(60_000, Math.max(1_000, Math.floor(idleTimeoutMs / 2))),
     );
@@ -2477,7 +2586,7 @@ export async function startServer(
     }
   }
 
-  return { port, url, isEmpty: initialDiffData.isEmpty || false, server };
+  return { port, url, isEmpty: initialDiffData.isEmpty || false, server, shutdown };
 }
 
 async function startServerWithFallback(

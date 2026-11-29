@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import { createWriteStream, type WriteStream } from 'fs';
-import { chmod, mkdir, readFile, rename, writeFile } from 'fs/promises';
+import { chmod, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join, resolve } from 'path';
 import { randomUUID } from 'crypto';
@@ -15,6 +15,12 @@ import type {
 
 const DEFAULT_TERMINAL_BUFFER_LIMIT = 512 * 1024;
 const STOP_KILL_TIMEOUT_MS = 3_000;
+/** After the direct child exits, wait this long for its stdio to close before reaping the group. */
+const EXIT_CLOSE_GRACE_MS = 2_000;
+const MAX_FINISHED_RUNS_IN_MEMORY = 50;
+const MAX_TERMINAL_LOG_BYTES = 8 * 1024 * 1024;
+const RUN_FILE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const USE_PROCESS_GROUPS = process.platform !== 'win32';
 const CODEX_NON_INTERACTIVE_ARGS = [
   '--dangerously-bypass-approvals-and-sandbox',
   '--dangerously-bypass-hook-trust',
@@ -76,6 +82,8 @@ interface InternalAgentRun extends AgentRunSnapshot {
   suppressFinalResult: boolean;
   persistQueue: Promise<void>;
   stopTimer?: NodeJS.Timeout;
+  exitTimer?: NodeJS.Timeout;
+  logBytes?: number;
 }
 
 export class AgentRunConflictError extends Error {}
@@ -196,6 +204,74 @@ export class AgentRunManager {
     );
     this.buildArgs = options.buildArgs ?? buildArgsFromTemplate(options.commandTemplate ?? {});
     this.onFinalResult = options.onFinalResult;
+    if (this.enabled) void this.removeExpiredRunFiles();
+  }
+
+  /** Run artifacts (prompt result, terminal log, metadata) are only useful for a while. */
+  private async removeExpiredRunFiles(): Promise<void> {
+    let names: string[];
+    try {
+      names = await readdir(this.runsDirectory);
+    } catch {
+      return;
+    }
+    const cutoff = Date.now() - RUN_FILE_RETENTION_MS;
+    await Promise.all(
+      names
+        .filter((name) => /\.(final\.md|ansi\.log|json)$/u.test(name))
+        .map(async (name) => {
+          const path = join(this.runsDirectory, name);
+          try {
+            if ((await stat(path)).mtimeMs < cutoff) await rm(path, { force: true });
+          } catch {
+            // already removed or unreadable
+          }
+        }),
+    );
+  }
+
+  /** Signals the whole process group so wrapper scripts cannot leave the real Agent running. */
+  private signalRun(run: InternalAgentRun, signal: NodeJS.Signals): void {
+    const pid = run.process?.pid;
+    if (!pid) return;
+    if (USE_PROCESS_GROUPS) {
+      try {
+        process.kill(-pid, signal);
+        return;
+      } catch {
+        // group already gone; fall back to the direct child
+      }
+    }
+    try {
+      run.process?.kill(signal);
+    } catch {
+      // already exited
+    }
+  }
+
+  /** Last-resort synchronous cleanup for process exit: no Agent may outlive CodeEye. */
+  killAll(): void {
+    for (const run of this.runs.values()) {
+      if (isActiveStatus(run.status)) this.signalRun(run, 'SIGKILL');
+    }
+  }
+
+  hasActiveRuns(): boolean {
+    return [...this.runs.values()].some((run) => isActiveStatus(run.status));
+  }
+
+  /** Drops the oldest finished runs from memory; their files stay on disk until they expire. */
+  private pruneFinishedRuns(): void {
+    const finished = [...this.runs.values()]
+      .filter((run) => run.finalized && !isActiveStatus(run.status))
+      .sort((left, right) => left.createdAt.localeCompare(right.createdAt));
+    for (const run of finished.slice(
+      0,
+      Math.max(0, finished.length - MAX_FINISHED_RUNS_IN_MEMORY),
+    )) {
+      this.runs.delete(run.id);
+      this.listeners.delete(run.id);
+    }
   }
 
   isEnabled(): boolean {
@@ -264,6 +340,8 @@ export class AgentRunManager {
       env: process.env,
       shell: false,
       stdio: ['pipe', 'pipe', 'pipe'],
+      // Own process group, so stop/exit can reach every process the Agent starts.
+      detached: USE_PROCESS_GROUPS,
     });
     run.process = child;
     run.pid = child.pid;
@@ -286,6 +364,16 @@ export class AgentRunManager {
     child.stderr.on('data', (chunk: string) => this.appendOutput(run, chunk));
     child.once('error', (error) => {
       void this.finalize(run, 'failed', null, `启动 Agent 失败：${error.message}`);
+    });
+    child.once('exit', (code) => {
+      // A grandchild that inherited the pipes can keep 'close' from ever firing; reap the group.
+      run.exitTimer = setTimeout(() => {
+        if (run.finalized) return;
+        this.signalRun(run, 'SIGKILL');
+        const status = run.stopRequested ? 'cancelled' : code === 0 ? 'completed' : 'failed';
+        void this.finalize(run, status, code, undefined);
+      }, EXIT_CLOSE_GRACE_MS);
+      run.exitTimer.unref();
     });
     child.once('close', (code) => {
       if (run.finalized) return;
@@ -340,17 +428,11 @@ export class AgentRunManager {
     run.stopRequested = true;
     this.appendOutput(run, '\r\n[CodeEye] 正在停止 Agent...\r\n');
     void this.persist(run).catch(() => undefined);
-    if (run.process && run.process.exitCode === null && run.process.signalCode === null) {
-      run.process.kill('SIGTERM');
+    if (run.process && !run.finalized) {
+      this.signalRun(run, 'SIGTERM');
+      // Escalate even if the direct child already exited: its group may still be running.
       run.stopTimer = setTimeout(() => {
-        if (
-          !run.finalized &&
-          run.process &&
-          run.process.exitCode === null &&
-          run.process.signalCode === null
-        ) {
-          run.process.kill('SIGKILL');
-        }
+        if (!run.finalized) this.signalRun(run, 'SIGKILL');
       }, STOP_KILL_TIMEOUT_MS);
     } else {
       void this.finalize(run, 'cancelled', null, undefined);
@@ -381,17 +463,31 @@ export class AgentRunManager {
     return matchingRuns.map(cloneRun);
   }
 
-  shutdown(): void {
-    for (const run of this.runs.values()) {
-      if (isActiveStatus(run.status)) {
-        this.stop(run.id);
-      }
+  /** Stops every active run and waits (bounded) for them to finish before the server exits. */
+  async shutdown(timeoutMs = STOP_KILL_TIMEOUT_MS + 1_000): Promise<void> {
+    const active = [...this.runs.values()].filter((run) => isActiveStatus(run.status));
+    for (const run of active) this.stop(run.id);
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline && active.some((run) => !run.finalized)) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    for (const run of active) {
+      if (!run.finalized) this.signalRun(run, 'SIGKILL');
     }
   }
 
   private appendOutput(run: InternalAgentRun, chunk: string): void {
     if (!chunk) return;
-    run.logStream?.write(chunk);
+    const logBytes = run.logBytes ?? 0;
+    if (logBytes < MAX_TERMINAL_LOG_BYTES) {
+      const bytes = Buffer.byteLength(chunk);
+      run.logStream?.write(
+        logBytes + bytes > MAX_TERMINAL_LOG_BYTES
+          ? `${chunk}\n[CodeEye] 日志已达上限，后续输出不再写入文件\n`
+          : chunk,
+      );
+      run.logBytes = logBytes + bytes;
+    }
     run.terminalOutput = `${run.terminalOutput}${chunk}`.slice(-this.terminalBufferLimit);
     if (!run.sessionId) {
       const sessionId = run.terminalOutput
@@ -424,6 +520,9 @@ export class AgentRunManager {
     if (run.finalized) return;
     run.finalized = true;
     if (run.stopTimer) clearTimeout(run.stopTimer);
+    if (run.exitTimer) clearTimeout(run.exitTimer);
+    // Leftover processes of a finished run are never wanted.
+    if (USE_PROCESS_GROUPS) this.signalRun(run, 'SIGKILL');
     run.logStream?.end();
     let resolvedStatus = status;
     run.exitCode = exitCode;
@@ -473,6 +572,7 @@ export class AgentRunManager {
     run.status = resolvedStatus;
     await this.persist(run).catch(() => undefined);
     this.emitStatus(run);
+    this.pruneFinishedRuns();
   }
 
   private persist(run: InternalAgentRun): Promise<void> {

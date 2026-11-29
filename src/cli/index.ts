@@ -26,7 +26,9 @@ import { createCommentCommand } from './comment.js';
 import { getPrPatch, getPrCommentImports } from './github.js';
 import {
   DEFAULT_MAX_SERVERS,
+  createActivityRecorder,
   createInstanceKey,
+  currentEntry,
   findReusableInstance,
   makeRoomForInstance,
   registerInstance,
@@ -111,77 +113,76 @@ async function startBackgroundProcess(): Promise<void> {
     childArgs.push('--no-open');
   }
 
+  // The server outlives this process. Its stdout/stderr must not be pipes owned by this process:
+  // once we exit, any later console write would hit EPIPE and kill the server. Server info comes
+  // back over a one-shot IPC channel that the child closes right after reporting.
   const child = spawn(process.execPath, [scriptPath, ...childArgs], {
     detached: true,
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
     env: {
       ...process.env,
       [BACKGROUND_CHILD_ENV]: '1',
     },
   });
 
-  child.stdout.setEncoding('utf8');
-  child.stderr.setEncoding('utf8');
-
   await new Promise<void>((resolve, reject) => {
-    const timeout = setTimeout(() => {
-      reject(new Error('Timed out while starting background CodeEye server'));
-    }, 10_000);
-    let stderr = '';
     let settled = false;
-
     const finish = (callback: () => void) => {
-      if (settled) {
-        return;
-      }
+      if (settled) return;
       settled = true;
       clearTimeout(timeout);
+      child.removeAllListeners();
+      if (child.connected) child.disconnect();
+      child.unref();
       callback();
     };
+    const timeout = setTimeout(() => {
+      finish(() => {
+        // Do not leave a half-started server behind.
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // already gone
+        }
+        reject(new Error('Timed out while starting background CodeEye server'));
+      });
+    }, BACKGROUND_START_TIMEOUT_MS);
 
-    let stdoutBuffer = '';
-    child.stdout.on('data', (chunk: string) => {
-      stdoutBuffer += chunk;
-      const lines = stdoutBuffer.split(/\r?\n/u);
-      stdoutBuffer = lines.pop() ?? '';
-      // Only the JSON server info line counts; logs such as "Port 4966 is busy" come first.
-      const line = lines.map((value) => value.trim()).find((value) => value.startsWith('{'));
-
-      if (!line) {
+    child.on('message', (message: unknown) => {
+      const info = message as { port?: unknown; pid?: unknown; error?: unknown };
+      if (typeof info?.error === 'string') {
+        const errorMessage = info.error;
+        finish(() => reject(new Error(errorMessage)));
         return;
       }
-
-      finish(() => {
-        console.log(line);
-        // Release the pipes too, otherwise the parent never exits.
-        child.stdout.destroy();
-        child.stderr.destroy();
-        child.unref();
-        resolve();
-      });
+      if (typeof info?.port === 'number' && typeof info?.pid === 'number') {
+        finish(() => {
+          console.log(JSON.stringify(message));
+          resolve();
+        });
+      }
     });
-
-    child.stderr.on('data', (chunk: string) => {
-      stderr += chunk;
-    });
-
-    child.once('error', (error) => {
-      finish(() => {
-        reject(error);
-      });
-    });
-
-    child.once('exit', (code) => {
-      finish(() => {
-        const trimmedStderr = stderr.trim();
-        reject(
-          new Error(
-            trimmedStderr || `Background CodeEye server exited early (code ${code ?? 'unknown'})`,
-          ),
-        );
-      });
-    });
+    child.once('error', (error) => finish(() => reject(error)));
+    child.once('exit', (code) =>
+      finish(() =>
+        reject(new Error(`Background CodeEye server exited early (code ${code ?? 'unknown'})`)),
+      ),
+    );
   });
+}
+
+/** Background child: hand server info (or a startup error) to the launcher, then drop the channel. */
+function reportToLauncher(message: Record<string, unknown>, onSent?: () => void): boolean {
+  if (typeof process.send !== 'function' || !process.connected) return false;
+  try {
+    process.send(message, () => {
+      if (process.connected) process.disconnect();
+      onSent?.();
+    });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 interface CliOptions {
@@ -237,6 +238,9 @@ interface CodeEyeAgentConfig {
 
 const BACKGROUND_CHILD_ENV = 'CODEEYE_BACKGROUND_CHILD';
 const LEGACY_BACKGROUND_CHILD_ENV = 'DIFIT_BACKGROUND_CHILD';
+const BACKGROUND_START_TIMEOUT_MS = 60_000;
+const SHUTDOWN_TIMEOUT_MS = 6_000;
+let serverShutdown: (() => Promise<void>) | undefined;
 
 function parseJsonStringArray(value: string): string[] {
   let parsed: unknown;
@@ -411,6 +415,8 @@ program
         DEFAULT_IDLE_TIMEOUT_MINUTES,
       );
       const instanceKey = createInstanceKey(process.cwd(), process.argv.slice(2));
+      // Set once the server is registered; until then activity has nowhere to go.
+      let recordActivity: () => void = () => undefined;
 
       if (options.background && !isBackgroundChild) {
         // The same review is already being served: hand back that instance instead of stacking another.
@@ -455,11 +461,16 @@ program
           );
         }
         // SIGTERM/SIGHUP would otherwise skip the 'exit' handlers that clean up the registry.
-        for (const signal of ['SIGTERM', 'SIGHUP'] as const) {
-          process.once(signal, () => process.exit(0));
-        }
-        if (backgroundMode) {
-          process.once('SIGINT', () => process.exit(0));
+        const signals = backgroundMode
+          ? (['SIGTERM', 'SIGHUP', 'SIGINT'] as const)
+          : (['SIGTERM', 'SIGHUP'] as const);
+        for (const signal of signals) {
+          process.once(signal, () => {
+            // Let the server stop its Agents first; never hang on it.
+            const done = () => process.exit(0);
+            setTimeout(done, SHUTDOWN_TIMEOUT_MS).unref();
+            void (serverShutdown?.() ?? Promise.resolve()).finally(done);
+          });
         }
       }
 
@@ -543,7 +554,9 @@ program
         });
 
         if (backgroundMode) {
-          console.log(JSON.stringify({ port, url, pid: process.pid }));
+          if (!reportToLauncher({ port, url, pid: process.pid })) {
+            console.log(JSON.stringify({ port, url, pid: process.pid }));
+          }
           return;
         }
 
@@ -588,7 +601,7 @@ program
         process.exit(1);
       }
 
-      const { url, port, isEmpty } = await startServer({
+      const { url, port, isEmpty, shutdown } = await startServer({
         selection,
         preferredPort: options.port,
         host: options.host,
@@ -596,6 +609,7 @@ program
         clearComments: options.clean,
         keepAlive: options.keepAlive,
         idleTimeoutMs: Math.round(idleTimeoutMinutes * 60_000),
+        onActivity: () => recordActivity(),
         includeUntracked: options.includeUntracked || options.keepAlive || isBackgroundChild,
         watch: options.watch,
         contextLines: options.context,
@@ -622,9 +636,11 @@ program
         ...(commentImports.length > 0 ? { commentImports } : {}),
       });
 
+      serverShutdown = shutdown;
+
       if (options.keepAlive) {
         const now = Date.now();
-        registerInstance({
+        const record = {
           pid: process.pid,
           port,
           url,
@@ -632,11 +648,16 @@ program
           repoPath: repoPath ?? process.cwd(),
           startedAt: now,
           lastUsedAt: now,
-        });
+          entry: currentEntry(),
+        };
+        registerInstance(record);
+        recordActivity = createActivityRecorder(record);
       }
 
       if (backgroundMode) {
-        console.log(JSON.stringify({ port, url, pid: process.pid }));
+        if (!reportToLauncher({ port, url, pid: process.pid })) {
+          console.log(JSON.stringify({ port, url, pid: process.pid }));
+        }
         return;
       }
 
@@ -678,10 +699,19 @@ program
           // Silently ignore fetch errors during shutdown
         }
 
+        await Promise.race([
+          shutdown?.() ?? Promise.resolve(),
+          new Promise((resolve) => setTimeout(resolve, SHUTDOWN_TIMEOUT_MS).unref()),
+        ]);
         process.exit(0);
       });
     } catch (error) {
-      console.error('Error:', error instanceof Error ? error.message : 'Unknown error');
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      console.error('Error:', message);
+      await new Promise<void>((resolve) => {
+        if (!reportToLauncher({ error: message }, resolve)) resolve();
+        setTimeout(resolve, 1_000).unref();
+      });
       process.exit(1);
     }
   });

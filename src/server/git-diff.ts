@@ -22,6 +22,8 @@ import {
 import { isGeneratedFile } from './generated-file-check.js';
 
 const GIT_COMMAND_TIMEOUT_MS = 30_000;
+const MAX_UNTRACKED_DIFF_FILES = 500;
+const MAX_UNTRACKED_DIFF_CHARS = 32 * 1024 * 1024;
 const GIT_DIFF_MAX_BUFFER = 50 * 1024 * 1024;
 export const DEFAULT_REVISION_COMMIT_LIMIT = 1000;
 
@@ -628,10 +630,14 @@ export class GitDiffParser {
     ignoreWhitespace: boolean,
     contextLines?: number,
   ): Promise<string> {
-    const untrackedFiles = await this.listUntrackedFiles();
+    // One git process per file: bound both the count and the total size so a directory of
+    // generated, non-ignored files cannot spawn thousands of processes on every refresh.
+    const untrackedFiles = (await this.listUntrackedFiles()).slice(0, MAX_UNTRACKED_DIFF_FILES);
     const diffParts: string[] = [];
+    let totalLength = 0;
 
     for (const file of untrackedFiles) {
+      if (totalLength >= MAX_UNTRACKED_DIFF_CHARS) break;
       const args = ['diff', '--no-index', '--no-ext-diff', '--color=never'];
       if (ignoreWhitespace) {
         args.push('-w');
@@ -644,6 +650,7 @@ export class GitDiffParser {
       const diff = await this.execGitDiff(args);
       if (diff.trim()) {
         diffParts.push(diff.trimEnd());
+        totalLength += diff.length;
       }
     }
 
@@ -1146,33 +1153,39 @@ export class GitDiffParser {
 
       // For git refs, we need to use child_process to execute git cat-file
       // to properly handle binary data
-      const { execFileSync } = await import('child_process');
+      const { execFile } = await import('child_process');
+      // Async with a timeout: a slow or locked git must not freeze every other request.
+      const runGit = (args: string[]) =>
+        new Promise<Buffer>((resolveGit, rejectGit) => {
+          execFile(
+            'git',
+            args,
+            {
+              cwd: this.repoPath,
+              maxBuffer: 10 * 1024 * 1024, // 10MB limit
+              timeout: GIT_COMMAND_TIMEOUT_MS,
+              encoding: 'buffer',
+            },
+            (error, stdout) => (error ? rejectGit(error) : resolveGit(stdout)),
+          );
+        });
 
       // Handle staged files
       if (ref === 'staged') {
         // For staged files, use git show :filepath
         // Using execFileSync to prevent command injection
-        const buffer = execFileSync('git', ['show', `:${normalizedFilepath}`], {
-          cwd: this.repoPath,
-          maxBuffer: 10 * 1024 * 1024, // 10MB limit
-        });
-        return buffer;
+        return await runGit(['show', `:${normalizedFilepath}`]);
       }
 
       // First, get the blob hash for the file at the given ref
       // Using execFileSync to prevent command injection
-      const blobHash = execFileSync('git', ['rev-parse', `${ref}:${normalizedFilepath}`], {
-        cwd: this.repoPath,
-        encoding: 'utf8',
-        maxBuffer: 10 * 1024 * 1024,
-      }).trim();
+      const blobHash = (await runGit(['rev-parse', `${ref}:${normalizedFilepath}`]))
+        .toString('utf8')
+        .trim();
 
       // Then use git cat-file to get the raw binary content
       // Increase maxBuffer to handle large files (default is 1024*1024 = 1MB)
-      const buffer = execFileSync('git', ['cat-file', 'blob', blobHash], {
-        cwd: this.repoPath,
-        maxBuffer: 10 * 1024 * 1024, // 10MB limit
-      });
+      const buffer = await runGit(['cat-file', 'blob', blobHash]);
 
       return buffer;
     } catch (error) {

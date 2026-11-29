@@ -184,8 +184,28 @@ describe('FileWatcherService', () => {
 
       await callback(null, mockEvents);
 
-      expect(mockGit.checkIgnore).toHaveBeenCalledWith(['ignored-file.txt']);
-      expect(mockGit.checkIgnore).toHaveBeenCalledWith(['normal-file.txt']);
+      // One git process per batch of events, not one per file.
+      expect(mockGit.checkIgnore).toHaveBeenCalledTimes(1);
+      expect(mockGit.checkIgnore).toHaveBeenCalledWith(['ignored-file.txt', 'normal-file.txt']);
+    });
+
+    it('checks large event bursts in bounded batches and skips fully ignored ones', async () => {
+      const mockGit = {
+        checkIgnore: vi.fn((paths: string[]) => Promise.resolve(paths)),
+      };
+      vi.mocked(simpleGit).mockReturnValue(mockGit as any);
+
+      await fileWatcher.start(DiffMode.DOT, TEST_REPO_PATH, 300);
+      const callback = vi.mocked(subscribe).mock.calls[0][1];
+      const mockEvents: Event[] = Array.from({ length: 1200 }, (_, index) => ({
+        path: `${TEST_REPO_PATH}/build/out-${index}.class`,
+        type: 'create' as const,
+      }));
+
+      await callback(null, mockEvents);
+
+      expect(mockGit.checkIgnore).toHaveBeenCalledTimes(3);
+      expect(Math.max(...mockGit.checkIgnore.mock.calls.map(([paths]) => paths.length))).toBe(500);
     });
 
     it('should handle gitignore check errors gracefully', async () => {

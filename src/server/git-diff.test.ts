@@ -83,46 +83,62 @@ describe('GitDiffParser', () => {
       expect(result).toBe(mockBuffer);
     });
 
+    const gitOptions = {
+      cwd: TEST_REPO_PATH,
+      maxBuffer: 10 * 1024 * 1024,
+      timeout: 30_000,
+      encoding: 'buffer',
+    };
+    const replyWith = (...results: Array<Buffer | Error>) => {
+      for (const result of results) {
+        mockExecFile.mockImplementationOnce(
+          (_file: string, _args: string[], _options: unknown, callback: Function) => {
+            if (result instanceof Error) callback(result, Buffer.alloc(0));
+            else callback(null, result);
+          },
+        );
+      }
+    };
+
     it('uses git show for staged files', async () => {
       const mockBuffer = Buffer.from('staged content');
-      mockExecFileSync.mockReturnValue(mockBuffer);
+      replyWith(mockBuffer);
 
       const result = await parser.getBlobContent('test.txt', 'staged');
 
-      expect(mockExecFileSync).toHaveBeenCalledWith('git', ['show', ':test.txt'], {
-        cwd: TEST_REPO_PATH,
-        maxBuffer: 10 * 1024 * 1024,
-      });
+      expect(mockExecFile).toHaveBeenCalledWith(
+        'git',
+        ['show', ':test.txt'],
+        gitOptions,
+        expect.any(Function),
+      );
       expect(result).toBe(mockBuffer);
     });
 
     it('uses git cat-file for git refs', async () => {
       const blobHash = 'abc123def456';
       const mockBuffer = Buffer.from('git content');
-
-      mockExecFileSync
-        .mockReturnValueOnce(blobHash + '\n') // First call for rev-parse
-        .mockReturnValueOnce(mockBuffer); // Second call for cat-file
+      replyWith(Buffer.from(`${blobHash}\n`), mockBuffer);
 
       const result = await parser.getBlobContent('test.txt', 'HEAD');
 
-      expect(mockExecFileSync).toHaveBeenCalledWith('git', ['rev-parse', 'HEAD:test.txt'], {
-        cwd: TEST_REPO_PATH,
-        encoding: 'utf8',
-        maxBuffer: 10 * 1024 * 1024,
-      });
-      expect(mockExecFileSync).toHaveBeenCalledWith('git', ['cat-file', 'blob', blobHash], {
-        cwd: TEST_REPO_PATH,
-        maxBuffer: 10 * 1024 * 1024,
-      });
+      expect(mockExecFile).toHaveBeenCalledWith(
+        'git',
+        ['rev-parse', 'HEAD:test.txt'],
+        gitOptions,
+        expect.any(Function),
+      );
+      expect(mockExecFile).toHaveBeenCalledWith(
+        'git',
+        ['cat-file', 'blob', blobHash],
+        gitOptions,
+        expect.any(Function),
+      );
       expect(result).toBe(mockBuffer);
     });
 
     it('handles file size limit errors', async () => {
-      const error = new Error('maxBuffer exceeded');
-      mockExecFileSync.mockImplementation(() => {
-        throw error;
-      });
+      replyWith(new Error('maxBuffer exceeded'));
 
       await expect(parser.getBlobContent('large-file.jpg', 'HEAD')).rejects.toThrow(
         '图片文件 large-file.jpg 过大，无法显示（超过 10MB 限制）',
@@ -130,10 +146,7 @@ describe('GitDiffParser', () => {
     });
 
     it('handles ENOBUFS errors', async () => {
-      const error = new Error('ENOBUFS: buffer overflow');
-      mockExecFileSync.mockImplementation(() => {
-        throw error;
-      });
+      replyWith(new Error('ENOBUFS: buffer overflow'));
 
       await expect(parser.getBlobContent('large-file.jpg', 'HEAD')).rejects.toThrow(
         '图片文件 large-file.jpg 过大，无法显示（超过 10MB 限制）',
@@ -141,10 +154,7 @@ describe('GitDiffParser', () => {
     });
 
     it('handles general git errors', async () => {
-      const error = new Error('fatal: Path does not exist');
-      mockExecFileSync.mockImplementation(() => {
-        throw error;
-      });
+      replyWith(new Error('fatal: Path does not exist'));
 
       await expect(parser.getBlobContent('missing.txt', 'HEAD')).rejects.toThrow(
         '获取 HEAD 中 missing.txt 的文件内容失败：fatal: Path does not exist',
